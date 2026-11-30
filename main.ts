@@ -20,11 +20,30 @@ import { movesToString } from './cube.mjs';
 // chunks. So the improvement pass is kept short (it is the descent engine) and
 // the bulk of the pool goes to concentration, longest-incumbent-first, with a
 // per-cube cap high enough for one hard cube to soak a quarter of the pool.
+// v5 experiment log (each variant graded on the practice set, official scorer;
+// random-set figures are the seeded 200-cube harness, seed 987654321):
+// - v5a (split 5/18/77, cap 40%, stronger lb0): 729,553 — REGRESSED. Cutting
+//   the improvement pass starved i002 (17->19) and i003 (16->18); the slice
+//   round-robin descent does real work that whole-job concentration does not
+//   replace. Allocation restored to the v4 split from v5b on.
+// - v5b (v4 split + stronger lb0 in search.mjs — the root lower bound also
+//   takes the corner-permutation / placement total-length distances, which
+//   only sharpens the concentration gap order): 754,830 — exact tie with
+//   v3/v4; the lb0 change is kept (sound, free) but moves nothing alone.
+// - v5c (v5b + ordered children: every frame's surviving children are stored
+//   sorted by bound and explored best-first, endpoints ordered by phase-2
+//   bound — see search.mjs): 760,524 practice (i008 19->18); random set
+//   828,342 vs v3's 825,848 and v4's 825,333. The ordering gain is real.
+// - v5d (v5c + budget 330M -> 360M): 786,778 practice (i004 19->15 on top of
+//   v5c's i008 win); random set 830,232, mean length 17.05, worst batch
+//   49.9 s. Without the ordering, 360M alone changed nothing in v4's tests;
+//   with it, the extra attempts reach solutions the old walk order missed.
+//   v5d is the shipped v5 configuration.
 // Budget size: the search sustains ~9.2M attempts/second on the build machine
-// (worst random batch ~8.2M/s) and table generation takes ~5.3 s, so 330M
-// attempts is ~36-40 s of search; the worst of 20 random batches stays ~45 s,
-// inside the 60 s grader wall with margin.
-const TOTAL_ATTEMPTS = 330_000_000;
+// (worst random batch ~8.2M/s) and table generation takes ~5.3 s, so 360M
+// attempts is ~39-43 s of search; the worst of 20 random batches measured
+// 49.9 s, inside the 60 s grader wall with margin.
+const TOTAL_ATTEMPTS = 360_000_000;
 const SEED_CAP = Math.floor(TOTAL_ATTEMPTS * 0.05 / 10);       // per cube
 const IMPROVE_CAP = Math.floor(TOTAL_ATTEMPTS * 0.45 / 10);    // per cube
 const EXTRA_CHUNK = Math.floor(TOTAL_ATTEMPTS * 0.50 / 40);    // per chunk
@@ -69,8 +88,14 @@ while (pool.count < TOTAL_ATTEMPTS && guard++ < 100000) {
     if (w.incumbent === null || w.exhausted || w.extraChunks * EXTRA_CHUNK >= EXTRA_CAP) continue;
     if (pick < 0) { pick = i; continue; }
     const p = works[pick].work;
-    if (w.incumbent.length > p.incumbent.length ||
-      (w.incumbent.length === p.incumbent.length && w.extraChunks < p.extraChunks)) {
+    // Gap-aware order (v4): the cube furthest from its proven lower bound has
+    // the most score still on the table; ties fall back to the longest
+    // incumbent, then to the cube that has soaked the fewest chunks.
+    const gapW = w.incumbent.length - w.lb0;
+    const gapP = p.incumbent.length - p.lb0;
+    if (gapW > gapP ||
+      (gapW === gapP && w.incumbent.length > p.incumbent.length) ||
+      (gapW === gapP && w.incumbent.length === p.incumbent.length && w.extraChunks < p.extraChunks)) {
       pick = i;
     }
   }

@@ -296,6 +296,34 @@ function buildPrune(moveA, sizeA, moveB, sizeB, moves) {
   return dist;
 }
 
+/** BFS distances on a single coordinate under the given moves: the minimum number
+ *  of moves that brings that coordinate home, ignoring every other coordinate.
+ *  Used as a bound on the TOTAL moves still needed from a state (any solution
+ *  must bring every coordinate home), which the pair/joint tables — bounds on
+ *  the phase-1 prefix only — cannot express. */
+function buildPrune1(moveT, size, moves) {
+  const dist = new Uint8Array(size).fill(255);
+  dist[0] = 0;
+  let frontier = [0];
+  let depth = 0;
+  while (frontier.length > 0) {
+    depth++;
+    const next = [];
+    for (let fi = 0; fi < frontier.length; fi++) {
+      const aBase = frontier[fi] * 18;
+      for (let mi = 0; mi < moves.length; mi++) {
+        const n = moveT[aBase + moves[mi]];
+        if (dist[n] === 255) {
+          dist[n] = depth;
+          next.push(n);
+        }
+      }
+    }
+    frontier = next;
+  }
+  return dist;
+}
+
 // ---- exact joint phase-1 pruning table (BFS in (twist, flip, slice) space) ----
 //
 // The pair tables above project the phase-1 state onto two coordinates at a time; the
@@ -551,6 +579,8 @@ export function buildTables() {
   const pruneTF = buildPrune(mv.twistMove, 2187, mv.flipMove, 2048, ALL_MOVES);
   const pruneCS = buildPrune(mv.cpMove, 40320, mv.spMove, 24, P2_MOVES);
   const pruneES = buildPrune(mv.epMove, 40320, mv.spMove, 24, P2_MOVES);
+  const pruneCP = buildPrune1(mv.cpMove, 40320, ALL_MOVES);
+  const prunePL = buildPrune1(mv.placeMove, 11880, ALL_MOVES);
   const joint = buildJoint(mv);
-  return { ...mv, pruneTS, pruneFS, pruneTF, pruneCS, pruneES, ...joint };
+  return { ...mv, pruneTS, pruneFS, pruneTF, pruneCS, pruneES, pruneCP, prunePL, ...joint };
 }
