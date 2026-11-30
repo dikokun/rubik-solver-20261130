@@ -304,100 +304,237 @@ function buildPrune(moveA, sizeA, moveB, sizeB, moves) {
 // completed BFS layer. The quotient graph is well defined because each coordinate's
 // transition depends only on that coordinate, and any real path to G1 projects to a
 // quotient path of the same length, so the stored distance never exceeds the true
-// phase-1 distance: the bound is admissible. States are stored sparsely in an
-// open-addressed hash (2^25 slots, Uint32 keys, Uint8 distances). BFS completes full
-// layers while the entry cap lasts; a layer the cap interrupts does not count, and a
-// lookup miss then returns (completedLayers + 1), which is still a valid lower bound
-// because every unstored state lies beyond the last fully stored layer. The cap is a
-// pure count, never a clock, so the table is identical on every run.
+// phase-1 distance: the bound is admissible. BFS completes full layers while the
+// entry caps last; a layer a cap interrupts does not count, and a lookup miss then
+// returns a valid lower bound because every unstored state lies beyond the last
+// fully stored layer. The caps are pure counts, never a clock, so the table is
+// identical on every run.
+//
+// Storage follows a profile of the v2 single-hash layout. Probes split sharply by
+// remaining depth: deep in the tree (rem below the last completed layer) probes
+// nearly always HIT states in the inner layers, which hold only ~1.1M states —
+// those live in a small hash (2^22 slots) with exact distances. At rem equal to
+// the last completed layer (~12M states), ~99% of probes are misses that prune
+// via the miss bound; for that layer only membership matters, never the exact
+// distance (it is the layer number by construction), so it is stored as a hash
+// bitset: one bit per state under a 30-bit mix, one memory access per probe, no
+// probe chain. A member always has its bit set (no false negatives), and a false
+// positive (~1.1% of non-members at this density) merely returns the layer
+// number instead of the miss bound — still a valid lower bound, just a weaker
+// prune. The last layer is generated into a transient hash (2^24 slots) purely
+// for exact dedupe during BFS, converted to the bitset from the completed
+// frontier list, and dropped.
 
-export const JOINT_LOG = 25;
-export const JOINT_SIZE = 1 << JOINT_LOG;
-export const JOINT_MASK = JOINT_SIZE - 1;
-export const JOINT_SHIFT = 32 - JOINT_LOG;
+export const JOINT_SMALL_LOG = 22;
+export const JOINT_SMALL_SIZE = 1 << JOINT_SMALL_LOG;
+export const JOINT_SMALL_MASK = JOINT_SMALL_SIZE - 1;
+export const JOINT_SMALL_SHIFT = 32 - JOINT_SMALL_LOG;
 const JOINT_EMPTY = 0xFFFFFFFF;
-const JOINT_MAX_ENTRIES = Math.floor(JOINT_SIZE * 0.7);
+const JOINT_SMALL_MAX = Math.floor(JOINT_SMALL_SIZE * 0.7);
+const GEN_LOG = 24;                       // transient generation hash for the last layer
+const GEN_SIZE = 1 << GEN_LOG;
+const GEN_MASK = GEN_SIZE - 1;
+const GEN_SHIFT = 32 - GEN_LOG;
+const GEN_MAX = Math.floor(GEN_SIZE * 0.85);
 const IDX_STRIDE_FL = 495;          // slice coordinate range
 const IDX_STRIDE_TW = 2048 * 495;   // flip coordinate range times slice range
+
+// Hash bitset over the last completed layer's states: 2^30 bits.
+export const JOINT_BITS_LOG = 30;
+export const JOINT_BITS_MASK = (1 << JOINT_BITS_LOG) - 1;
+export const JOINT_BIT_WORDS = 1 << (JOINT_BITS_LOG - 5);
 
 export function jointIndex(tw, fl, sl) {
   return tw * IDX_STRIDE_TW + fl * IDX_STRIDE_FL + sl;
 }
 
-export function jointHash(idx) {
-  return (Math.imul(idx, 2654435761) >>> 0) >>> JOINT_SHIFT;
+function hash32(idx) {
+  return Math.imul(idx, 2654435761) >>> 0;
 }
 
-/** Bound from the joint table: the exact stored distance on a hit, else T.jointMiss. */
-export function jointBound(T, tw, fl, sl) {
-  const idx = jointIndex(tw, fl, sl);
-  const keys = T.jointKeys;
-  let h = jointHash(idx);
+// Splitmix-style finalizer: decorrelates the bitset position from the index's
+// bit patterns (a plain multiplicative hash leaves the position a function of
+// too few index bits and collides wholesale — measured during v3 development).
+function mix32(x) {
+  x ^= x >>> 16;
+  x = Math.imul(x, 2246822507);
+  x ^= x >>> 13;
+  x = Math.imul(x, 3266489909);
+  x ^= x >>> 16;
+  return x >>> 0;
+}
+
+/** Bit position of a state in the last-layer bitset. */
+export function jointBitIndex(idx) {
+  return mix32(idx ^ 0x9E3779B9) & JOINT_BITS_MASK;
+}
+
+/** True when idx's bit is set in the last-layer bitset (all members; ~1.1% of
+ *  non-members are false positives). */
+export function jointBitHas(T, idx) {
+  const b = jointBitIndex(idx);
+  return ((T.jointBitset[b >> 5] >>> (b & 31)) & 1) === 1;
+}
+
+function probeHash(keys, dist, mask, shift, idx) {
+  let h = hash32(idx) >>> shift;
   while (true) {
     const k = keys[h];
-    if (k === idx) return T.jointDist[h];
-    if (k === JOINT_EMPTY) return T.jointMiss;
-    h = (h + 1) & JOINT_MASK;
+    if (k === idx) return dist[h];
+    if (k === JOINT_EMPTY) return -1;
+    h = (h + 1) & mask;
   }
+}
+
+/** Full bound from the joint table: the exact stored distance for an inner-layer
+ *  state (small hash), the last completed layer's number for a state in that
+ *  layer (bitset), else T.jointMiss. Never exceeds the true distance: a bitset
+ *  false positive returns the layer number for a state beyond it, which is
+ *  still a lower bound. */
+export function jointBound(T, tw, fl, sl) {
+  const idx = jointIndex(tw, fl, sl);
+  const s = probeHash(T.jointSmallKeys, T.jointSmallDist, JOINT_SMALL_MASK, JOINT_SMALL_SHIFT, idx);
+  if (s >= 0) return s;
+  if (T.jointBitsetLive && jointBitHas(T, idx)) return T.jointLayers;
+  return T.jointMiss;
+}
+
+/** Rem-aware bound for the search's hot loop, where the caller only needs to know
+ *  whether the bound exceeds `rem` (rem < T.jointMiss). Cheaper than jointBound:
+ *  for rem below the last completed layer, a small-hash miss already proves the
+ *  distance is at least that layer, which exceeds rem, so the bitset is never
+ *  touched; at rem == last completed layer the bitset settles membership in one
+ *  access. The returned value never exceeds the true distance (admissible), and
+ *  it exceeds rem exactly when the full jointBound would. */
+export function jointBoundRem(T, tw, fl, sl, rem) {
+  const idx = jointIndex(tw, fl, sl);
+  const s = probeHash(T.jointSmallKeys, T.jointSmallDist, JOINT_SMALL_MASK, JOINT_SMALL_SHIFT, idx);
+  if (s >= 0) return s;
+  if (rem < T.jointLayers) return T.jointLayers; // beyond the inner layers: >= last layer > rem
+  if (T.jointBitsetLive && jointBitHas(T, idx)) return T.jointLayers;
+  return T.jointMiss;
 }
 
 function buildJoint(mv) {
   const TW = mv.twistMove, FL = mv.flipMove, SL = mv.sliceMove;
-  const keys = new Uint32Array(JOINT_SIZE).fill(JOINT_EMPTY);
-  const dist = new Uint8Array(JOINT_SIZE);
-  const insert = (idx, depth) => {
-    let h = jointHash(idx);
+  const smallKeys = new Uint32Array(JOINT_SMALL_SIZE).fill(JOINT_EMPTY);
+  const smallDist = new Uint8Array(JOINT_SMALL_SIZE);
+  const insertInto = (keys, mask, shift, idx, depth, distArr) => {
+    let h = hash32(idx) >>> shift;
     while (true) {
       const k = keys[h];
-      if (k === JOINT_EMPTY) { keys[h] = idx; dist[h] = depth; return true; }
+      if (k === JOINT_EMPTY) { keys[h] = idx; if (distArr) distArr[h] = depth; return true; }
       if (k === idx) return false;
-      h = (h + 1) & JOINT_MASK;
+      h = (h + 1) & mask;
     }
   };
-  insert(0, 0);
-  let entries = 1;
+  // Layers go to the small hash while they fit under its cap. The first layer
+  // that does not fit is generated into the transient generation hash (exact
+  // dedupe only), and on completion converted to the bitset and dropped. The
+  // invariant the bounds rely on: the small hash holds exactly the inner layers
+  // 0..jointLayers-1 and the bitset exactly layer jointLayers, so a small-hash
+  // miss proves distance >= jointLayers. If the last layer cannot complete it
+  // is discarded whole (jointBitsetLive = false) and the bounds fall back to
+  // the inner layers plus the miss bound — weaker, still admissible.
+  let smallEntries = 0;
+  let lastEntries = 0;
   let frontier = new Uint32Array(1 << 16);
   frontier[0] = 0;
   let fLen = 1;
-  let next = new Uint32Array(1 << 16);
   let completedLayers = 0;
+  let layerCounts = [];
+  // Allocated only once the last layer has completed, so it never coexists
+  // with the generation hash and frontier arrays at the memory peak.
+  let bitset = new Uint32Array(0);
+  let bitsetLive = false;
+  insertInto(smallKeys, JOINT_SMALL_MASK, JOINT_SMALL_SHIFT, 0, 0, smallDist);
+  smallEntries = 1;
+  layerCounts.push(1);
   while (fLen > 0) {
-    // Never start a layer that cannot possibly fit: each frontier state adds at
-    // most 18 entries, so if that worst case exceeds the cap the layer could only
-    // be interrupted — and an interrupted layer's entries would return exactly the
-    // miss bound anyway, so generating them buys nothing.
-    if (entries + fLen * 18 > JOINT_MAX_ENTRIES) break;
+    const depth = completedLayers + 1;
+    const toLast = smallEntries + fLen * 18 > JOINT_SMALL_MAX;
+    // Never start a layer that cannot fit its store: inner layers by the
+    // worst case (18 fresh states per frontier state) under the small cap; the
+    // last layer by a realistic-fit count under the generation cap (the layer
+    // sizes of this fixed quotient graph are constants, and an interrupted
+    // layer would be discarded anyway).
+    if (!toLast && smallEntries + fLen * 18 > JOINT_SMALL_MAX) break;
+    if (toLast && fLen * 13 > GEN_MAX) break;
+    // Pre-size the next frontier to the realistic branching (unique adds run
+    // ~11.6 per frontier state in this graph) in one allocation; the grow path
+    // keeps the worst case safe without a doubling transient at the peak.
+    let next = new Uint32Array(Math.max(1 << 16, fLen * 13));
     let nLen = 0;
+    const pushNext = (v) => {
+      if (nLen === next.length) {
+        const bigger = new Uint32Array(next.length * 2);
+        bigger.set(next);
+        next = bigger;
+      }
+      next[nLen++] = v;
+    };
     let capped = false;
-    for (let i = 0; i < fLen && !capped; i++) {
-      const idx = frontier[i];
-      const tw = (idx / IDX_STRIDE_TW) | 0;
-      const rem = idx - tw * IDX_STRIDE_TW;
-      const fl = (rem / IDX_STRIDE_FL) | 0;
-      const sl = rem - fl * IDX_STRIDE_FL;
-      const twB = tw * 18, flB = fl * 18, slB = sl * 18;
-      for (let mvx = 0; mvx < 18; mvx++) {
-        const nidx = TW[twB + mvx] * IDX_STRIDE_TW + FL[flB + mvx] * IDX_STRIDE_FL + SL[slB + mvx];
-        if (insert(nidx, completedLayers + 1)) {
-          entries++;
-          if (entries > JOINT_MAX_ENTRIES) { capped = true; break; }
-          if (nLen === next.length) {
-            const bigger = new Uint32Array(next.length * 2);
-            bigger.set(next);
-            next = bigger;
+    let added = 0;
+    if (!toLast) {
+      for (let i = 0; i < fLen && !capped; i++) {
+        const idx = frontier[i];
+        const tw = (idx / IDX_STRIDE_TW) | 0;
+        const rem = idx - tw * IDX_STRIDE_TW;
+        const fl = (rem / IDX_STRIDE_FL) | 0;
+        const sl = rem - fl * IDX_STRIDE_FL;
+        const twB = tw * 18, flB = fl * 18, slB = sl * 18;
+        for (let mvx = 0; mvx < 18; mvx++) {
+          const nidx = TW[twB + mvx] * IDX_STRIDE_TW + FL[flB + mvx] * IDX_STRIDE_FL + SL[slB + mvx];
+          if (insertInto(smallKeys, JOINT_SMALL_MASK, JOINT_SMALL_SHIFT, nidx, depth, smallDist)) {
+            added++;
+            if (smallEntries + added > JOINT_SMALL_MAX) { capped = true; break; }
+            pushNext(nidx);
           }
-          next[nLen++] = nidx;
         }
       }
+      if (capped) break;
+      smallEntries += added;
+    } else {
+      const genKeys = new Uint32Array(GEN_SIZE).fill(JOINT_EMPTY);
+      for (let i = 0; i < fLen && !capped; i++) {
+        const idx = frontier[i];
+        const tw = (idx / IDX_STRIDE_TW) | 0;
+        const rem = idx - tw * IDX_STRIDE_TW;
+        const fl = (rem / IDX_STRIDE_FL) | 0;
+        const sl = rem - fl * IDX_STRIDE_FL;
+        const twB = tw * 18, flB = fl * 18, slB = sl * 18;
+        for (let mvx = 0; mvx < 18; mvx++) {
+          const nidx = TW[twB + mvx] * IDX_STRIDE_TW + FL[flB + mvx] * IDX_STRIDE_FL + SL[slB + mvx];
+          if (probeHash(smallKeys, smallDist, JOINT_SMALL_MASK, JOINT_SMALL_SHIFT, nidx) >= 0) continue;
+          if (insertInto(genKeys, GEN_MASK, GEN_SHIFT, nidx, 0, null)) {
+            added++;
+            if (added > GEN_MAX) { capped = true; break; }
+            pushNext(nidx);
+          }
+        }
+      }
+      if (capped) break; // discard the interrupted layer whole
+      lastEntries = added;
+      bitset = new Uint32Array(JOINT_BIT_WORDS);
+      for (let i = 0; i < nLen; i++) {
+        const b = jointBitIndex(next[i]);
+        bitset[b >> 5] |= 1 << (b & 31);
+      }
+      bitsetLive = true;
     }
-    if (capped) break; // the interrupted layer does not count as completed
     completedLayers++;
-    const swap = frontier;
+    layerCounts.push(added);
+    if (toLast) break; // the bitset holds exactly the last completed layer
     frontier = next;
-    next = swap;
     fLen = nLen;
   }
-  return { jointKeys: keys, jointDist: dist, jointMiss: completedLayers + 1, jointLayers: completedLayers, jointEntries: entries };
+  return {
+    jointSmallKeys: smallKeys, jointSmallDist: smallDist, jointBitset: bitset,
+    jointBitsetLive: bitsetLive,
+    jointMiss: completedLayers + 1, jointLayers: completedLayers,
+    jointEntries: smallEntries + lastEntries,
+    jointSmallEntries: smallEntries, jointLastEntries: lastEntries, jointLayerCounts: layerCounts,
+  };
 }
 
 /** Generate every table the search needs. Returns the table set. */

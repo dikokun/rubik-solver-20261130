@@ -12,9 +12,19 @@
 // rotations) times the cube and its inverse. A solution found in a view is mapped back
 // to the original cube's notation and replay-verified before it is ever used.
 
-import { coordsFromCubie, endpointCoords, jointBound, JOINT_MASK, JOINT_SHIFT, SLICE_HOME, P2_MOVES } from './coords.mjs';
+import { coordsFromCubie, endpointCoords, jointBound, JOINT_BITS_MASK, JOINT_SMALL_MASK, JOINT_SMALL_SHIFT, SLICE_HOME, P2_MOVES } from './coords.mjs';
 import { fromFacelets, toFacelets, inverse, invertSequence } from './cube.mjs';
 import { ROTATIONS, rotateString, verifySolution } from './facelet.mjs';
+
+/** Last-layer bitset membership test, mirroring coords.mjs's jointBitIndex
+ *  (same splitmix finalizer) but allocation-free for the hot loop.
+ *  No false negatives. */
+function jointBitHasInline(bitset, idx, bitsMask) {
+  let x = idx ^ 0x9E3779B9;
+  x ^= x >>> 16; x = Math.imul(x, 2246822507); x ^= x >>> 13; x = Math.imul(x, 3266489909); x ^= x >>> 16;
+  const b = (x >>> 0) & bitsMask;
+  return ((bitset[b >> 5] >>> (b & 31)) & 1) === 1;
+}
 
 const FS = 16; // frame stride in the stack
 const K_KIND = 0, K_TW = 1, K_FL = 2, K_SL = 3, K_CP = 4, K_UP = 5, K_DP = 6, K_SP = 7,
@@ -96,7 +106,9 @@ export function runJob(job, pool, limit) {
   const TW = T.twistMove, FL = T.flipMove, SL = T.sliceMove, CP = T.cpMove,
     PL = T.placeMove, EP = T.epMove, SP = T.spMove;
   const PTS = T.pruneTS, PFS = T.pruneFS, PTF = T.pruneTF, PCS = T.pruneCS, PES = T.pruneES;
-  const JK = T.jointKeys, JD = T.jointDist, JMISS = T.jointMiss, JSH = JOINT_SHIFT, JMSK = JOINT_MASK;
+  const JMISS = T.jointMiss, JLAY = T.jointLayers, JBL = T.jointBitsetLive;
+  const JSK = T.jointSmallKeys, JSD = T.jointSmallDist, JBS = T.jointBitset;
+  const JSSH = JOINT_SMALL_SHIFT, JSMSK = JOINT_SMALL_MASK, JBM = JOINT_BITS_MASK;
   while (!job.done && job.sp > 0) {
     if (pool.count >= limit) return;
     const base = (job.sp - 1) * FS;
@@ -118,34 +130,49 @@ export function runJob(job, pool, limit) {
         const fl = FL[fl0 * 18 + mv];
         const sl = SL[sl0 * 18 + mv];
         const rem = job.d - depth - 1;
+        // Pair bounds with early exit: on the profiled stuck cubes the first
+        // table alone prunes a third of all children, so later lookups are only
+        // paid for children still alive.
         let h = PTS[tw * 495 + sl];
-        const hB = PFS[fl * 495 + sl];
-        if (hB > h) h = hB;
-        const hC = PTF[tw * 2048 + fl];
-        if (hC > h) h = hC;
         if (h > rem) continue;
-        // Exact joint (twist, flip, slice) bound: stored distance on a hash hit,
-        // the miss bound (last full BFS layer + 1) otherwise. Probed only when the
-        // pair bounds left the child alive and the child sits near the bound: the
-        // joint bound exceeds the pair max by at most 3 on 30,000 sampled states
-        // (it is strictly larger on 31% of them), so when the pair max is 4 or more
-        // below rem the probe could essentially never prune, and skipping it costs
-        // nothing measurable — the bound actually applied stays admissible either
-        // way, since both tables are admissible and a skipped probe just falls
-        // back to the pair max. Also skipped when rem >= miss bound, where no
-        // joint value (stored distances run to the last full layer, misses return
-        // that layer + 1) can exceed rem. At rem = 0 the probe is skipped too:
-        // pair max 0 there already means the goal state itself (each pair table's
-        // only zero is its origin), so the joint value is certainly 0 as well.
+        const hB = PFS[fl * 495 + sl];
+        if (hB > h) { h = hB; if (h > rem) continue; }
+        const hC = PTF[tw * 2048 + fl];
+        if (hC > h) { h = hC; if (h > rem) continue; }
+        // Exact joint (twist, flip, slice) bound, rem-aware (see coords.mjs):
+        // probed only when the pair bounds left the child alive and the child
+        // sits near the bound — the joint bound exceeds the pair max by at most
+        // 3 on sampled states, so when the pair max is 4 or more below rem the
+        // probe could essentially never prune, and skipping it costs nothing
+        // measurable (the applied bound stays admissible: both tables are
+        // admissible and a skipped probe falls back to the pair max). Skipped
+        // too when rem >= miss bound, where no joint value can exceed rem, and
+        // at rem = 0, where pair max 0 already means the goal state itself.
+        // Storage is split by layer: the small hash (inner layers, exact
+        // distances) answers most probes; at rem == last layer a small-hash
+        // miss is settled by the last layer's hash bitset — one memory access,
+        // no probe chain. A set bit means the state is in the last layer (or a
+        // ~1% false positive, which just returns the layer number as the
+        // bound: still admissible, a slightly weaker prune); a clear bit
+        // proves the state lies beyond the last layer.
         if (rem > 0 && rem < JMISS && h >= rem - 3) {
           const idx = tw * 1013760 + fl * 495 + sl;
-          let slot = (Math.imul(idx, 2654435761) >>> 0) >>> JSH;
-          let j = JMISS;
+          let slot = (Math.imul(idx, 2654435761) >>> 0) >>> JSSH;
+          let j = -1;
           while (true) {
-            const k = JK[slot];
-            if (k === idx) { j = JD[slot]; break; }
+            const k = JSK[slot];
+            if (k === idx) { j = JSD[slot]; break; }
             if (k === 0xFFFFFFFF) break;
-            slot = (slot + 1) & JMSK;
+            slot = (slot + 1) & JSMSK;
+          }
+          if (j < 0) {
+            if (rem < JLAY) {
+              j = JLAY; // not in an inner layer: distance >= last layer > rem
+            } else if (JBL && jointBitHasInline(JBS, idx, JBM)) {
+              j = JLAY;
+            } else {
+              j = JMISS;
+            }
           }
           if (j > rem) continue;
         }
@@ -209,9 +236,9 @@ export function runJob(job, pool, limit) {
         const spm = SP[spm0 * 18 + mv];
         const rem = job.limit2 - depth - 1;
         let h = PCS[cp * 24 + spm];
-        const hB = PES[ep * 24 + spm];
-        if (hB > h) h = hB;
         if (h > rem) continue;
+        const hB = PES[ep * 24 + spm];
+        if (hB > h) { h = hB; if (h > rem) continue; }
         if (cp === 0 && ep === 0 && spm === 0) {
           job.path2[depth] = mv;
           job.solution = Array.from(job.path1.slice(0, job.d)).concat(Array.from(job.path2.slice(0, depth + 1)));

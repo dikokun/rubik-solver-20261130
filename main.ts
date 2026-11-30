@@ -11,18 +11,24 @@ import { createWork, seedWork, improveWork, concentrateWork } from './search.mjs
 import { verifySolution } from './facelet.mjs';
 import { movesToString } from './cube.mjs';
 
-// Total node attempts for the whole set, split 5% seed / 70% improvement / 25%
-// concentration chunks (leftovers roll forward). Set from the measured rate on the
-// build machine: with the exact joint phase-1 table probed on near-bound children,
-// the search sustains ~9.4M attempts/second and table generation takes ~3.9 s, so
-// 285M attempts is ~30 s of search, ~34 s total on the practice set; the worst of
-// 20 random 10-cube batches at this budget stays under ~40 s, keeping a wide
-// margin under the 60 s grader wall even on a slower core.
-const TOTAL_ATTEMPTS = 285_000_000;
+// Total node attempts for the whole set, split 5% seed / 45% improvement / 50%
+// concentration chunks (leftovers roll forward). The split follows a v3 profile
+// of the v2 allocation: a flat improvement allotment is mostly spent proving
+// impossible targets on cubes that are already good, while the hard cubes keep
+// improving deep into concentration — one profiled cube fell from 19 to 15
+// moves between 32M and 65M cumulative attempts, all of it in concentration
+// chunks. So the improvement pass is kept short (it is the descent engine) and
+// the bulk of the pool goes to concentration, longest-incumbent-first, with a
+// per-cube cap high enough for one hard cube to soak a quarter of the pool.
+// Budget size: the search sustains ~9.2M attempts/second on the build machine
+// (worst random batch ~8.2M/s) and table generation takes ~5.3 s, so 330M
+// attempts is ~36-40 s of search; the worst of 20 random batches stays ~45 s,
+// inside the 60 s grader wall with margin.
+const TOTAL_ATTEMPTS = 330_000_000;
 const SEED_CAP = Math.floor(TOTAL_ATTEMPTS * 0.05 / 10);       // per cube
-const IMPROVE_CAP = Math.floor(TOTAL_ATTEMPTS * 0.70 / 10);    // per cube
-const EXTRA_CHUNK = Math.floor(TOTAL_ATTEMPTS * 0.25 / 40);    // per chunk
-const EXTRA_CAP = Math.floor(TOTAL_ATTEMPTS * 0.05);           // per cube across chunks
+const IMPROVE_CAP = Math.floor(TOTAL_ATTEMPTS * 0.45 / 10);    // per cube
+const EXTRA_CHUNK = Math.floor(TOTAL_ATTEMPTS * 0.50 / 40);    // per chunk
+const EXTRA_CAP = Math.floor(TOTAL_ATTEMPTS * 0.25);           // per cube across chunks
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
